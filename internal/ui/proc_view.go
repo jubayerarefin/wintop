@@ -3,8 +3,6 @@ package ui
 import (
 	"fmt"
 	"strings"
-
-	"github.com/charmbracelet/lipgloss"
 )
 
 func (m Model) renderProcBox(width, height int) string {
@@ -23,17 +21,13 @@ func (m Model) renderProcBox(width, height int) string {
 
 	// Title line
 	title := m.theme.TitleStyle.Render("processes")
-	procCountStr := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(
+	procCountStr := m.theme.ProcCountStyle.Render(
 		fmt.Sprintf("(%d/%d)", len(procs), totalProcs),
 	)
 
 	titleLine := fmt.Sprintf("%s %s", title, procCountStr)
 	if m.filterText != "" {
-		filterBadge := lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#282a36")).
-			Background(lipgloss.Color("#ffb86c")).
-			Padding(0, 1).
-			Render("filter: " + m.filterText)
+		filterBadge := m.theme.FilterBadgeStyle.Render("filter: " + m.filterText)
 		titleLine += " " + filterBadge
 	}
 
@@ -70,8 +64,7 @@ func (m Model) renderProcBox(width, height int) string {
 		memHdr += sortArrow
 	}
 
-	hdrStyle := lipgloss.NewStyle().Foreground(m.theme.TextSecondary).Bold(true)
-	headerRow := hdrStyle.Render(fmt.Sprintf("%-*s %-*s %*s %*s %*s %*s",
+	headerRow := m.theme.ProcHeaderStyle.Render(fmt.Sprintf("%-*s %-*s %*s %*s %*s %*s",
 		pidW, pidHdr,
 		nameW, nameHdr,
 		cpuW, cpuHdr,
@@ -128,13 +121,9 @@ func (m Model) renderProcBox(width, height int) string {
 		)
 
 		if isSelected {
-			line = lipgloss.NewStyle().
-				Background(m.theme.SelectedBg).
-				Foreground(m.theme.SelectedFg).
-				Bold(true).
-				Render(line)
+			line = m.theme.SelectedRowStyle.Render(line)
 		} else {
-			line = lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(line)
+			line = m.theme.NormalRowStyle.Render(line)
 		}
 
 		rows = append(rows, line)

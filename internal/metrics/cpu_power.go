@@ -135,12 +135,17 @@ func (c *CPUPowerCollector) QueryPower() float64 {
 }
 
 func (c *CPUPowerCollector) Close() {
-	if c == nil || !c.ready || c.closeQuery == nil {
+	if c == nil || c.closeQuery == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.closeQuery.Call(c.hQuery)
+	// The query handle is opened before counters are registered, so it can
+	// exist even when c.ready is false. Gate on the handle, not on ready.
+	if c.hQuery != 0 {
+		c.closeQuery.Call(c.hQuery)
+		c.hQuery = 0
+	}
 	c.ready = false
 }
 

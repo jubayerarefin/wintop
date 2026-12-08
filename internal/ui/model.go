@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +45,13 @@ type Model struct {
 	filterMode bool
 	filterText string
 
+	// Cached filtered+sorted process list. Rebuilt lazily by
+	// getFilteredProcesses only when the snapshot, sort key, sort direction,
+	// or filter text changes.
+	procCacheValid bool
+	procCache      []procEntry
+	procCacheProcs []metrics.ProcessInfo
+
 	// Status / Notification
 	statusMsg    string
 	statusExpiry time.Time
@@ -55,6 +63,12 @@ type SystemSnapshotWrapper struct {
 	netRecvHist []float64
 	netSentHist []float64
 	gpuHistory  []float64
+}
+
+// procEntry pairs a process with its precomputed lowercase name.
+type procEntry struct {
+	info      metrics.ProcessInfo
+	nameLower string
 }
 
 func NewModel(collector *metrics.Collector, version string) Model {
@@ -99,6 +113,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			netSentHist: netS,
 			gpuHistory:  gpuH,
 		}
+		m.invalidateProcCache()
 		if time.Now().After(m.statusExpiry) {
 			m.statusMsg = ""
 		}
@@ -113,10 +128,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if len(m.filterText) > 0 {
 					m.filterText = m.filterText[:len(m.filterText)-1]
 					m.selectedProcIdx = 0
+					m.invalidateProcCache()
 				}
 			case tea.KeyRunes:
 				m.filterText += string(msg.Runes)
 				m.selectedProcIdx = 0
+				m.invalidateProcCache()
 			}
 			return m, nil
 		}
@@ -133,16 +150,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "c":
 			m.filterText = ""
 			m.selectedProcIdx = 0
+			m.invalidateProcCache()
 			m.statusMsg = "Filter cleared"
 			m.statusExpiry = time.Now().Add(2 * time.Second)
 
 		case "s":
 			m.sortBy = (m.sortBy + 1) % 4
 			m.selectedProcIdx = 0
+			m.invalidateProcCache()
 
 		case "r":
 			m.sortAsc = !m.sortAsc
 			m.selectedProcIdx = 0
+			m.invalidateProcCache()
 
 		case "up", "k":
 			if m.selectedProcIdx > 0 {
@@ -194,27 +214,42 @@ func killProcess(pid int32) error {
 	return p.Kill()
 }
 
-func (m Model) getFilteredProcesses() []metrics.ProcessInfo {
-	var list []metrics.ProcessInfo
-	filter := strings.ToLower(m.filterText)
+// invalidateProcCache marks the cached filtered process list dirty. Call it
+// whenever the snapshot, sort key/direction, or filter text changes.
+func (m *Model) invalidateProcCache() {
+	m.procCacheValid = false
+}
 
-	for _, p := range m.snapshot.snap.Processes {
-		if filter == "" || strings.Contains(strings.ToLower(p.Name), filter) || strings.Contains(fmt.Sprintf("%d", p.PID), filter) {
-			list = append(list, p)
+func (m *Model) getFilteredProcesses() []metrics.ProcessInfo {
+	if m.procCacheValid {
+		return m.procCacheProcs
+	}
+
+	filter := strings.ToLower(m.filterText)
+	procs := m.snapshot.snap.Processes
+
+	// Precompute lowercase names once; never inside the sort comparator.
+	entries := make([]procEntry, 0, len(procs))
+	for _, p := range procs {
+		e := procEntry{info: p, nameLower: strings.ToLower(p.Name)}
+		if filter == "" ||
+			strings.Contains(e.nameLower, filter) ||
+			strings.Contains(strconv.Itoa(int(p.PID)), filter) {
+			entries = append(entries, e)
 		}
 	}
 
-	sort.Slice(list, func(i, j int) bool {
+	sort.Slice(entries, func(i, j int) bool {
 		var less bool
 		switch m.sortBy {
 		case SortByCPU:
-			less = list[i].CPUPercent < list[j].CPUPercent
+			less = entries[i].info.CPUPercent < entries[j].info.CPUPercent
 		case SortByMem:
-			less = list[i].MemPercent < list[j].MemPercent
+			less = entries[i].info.MemPercent < entries[j].info.MemPercent
 		case SortByPID:
-			less = list[i].PID < list[j].PID
+			less = entries[i].info.PID < entries[j].info.PID
 		case SortByName:
-			less = strings.ToLower(list[i].Name) < strings.ToLower(list[j].Name)
+			less = entries[i].nameLower < entries[j].nameLower
 		}
 		if m.sortAsc {
 			return less
@@ -222,7 +257,13 @@ func (m Model) getFilteredProcesses() []metrics.ProcessInfo {
 		return !less
 	})
 
-	return list
+	m.procCache = entries
+	m.procCacheProcs = make([]metrics.ProcessInfo, len(entries))
+	for i, e := range entries {
+		m.procCacheProcs[i] = e.info
+	}
+	m.procCacheValid = true
+	return m.procCacheProcs
 }
 
 func (m Model) View() string {

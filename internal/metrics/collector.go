@@ -23,8 +23,6 @@ type ProcessInfo struct {
 	MemPercent float32
 	MemRSS     uint64 // bytes
 	NumThreads int32
-	Status     string
-	Username   string
 }
 
 // DiskInfo holds disk drive stats.
@@ -84,11 +82,41 @@ type Collector struct {
 
 	cpuPower *CPUPowerCollector
 
+	// Static identity data, queried once at startup.
+	cpuName          string
+	cpuPhysicalCores int
+	cpuLogicalCores  int
+	hostname         string
+	osName           string
+
+	procNameCache     map[int32]procIdentity
+	procNameCacheTick int
+
+	diskPartitions   []disk.PartitionStat
+	lastDiskScan     time.Time
+	disksRefreshTime time.Duration
+
 	prevNetTime time.Time
 	prevNetRecv uint64
 	prevNetSent uint64
 
-	stopChan chan struct{}
+	stopChan   chan struct{}
+	stopOnce   sync.Once
+	lastFanTry time.Time
+	cachedFan  uint32
+}
+
+// disksRefreshInterval is how often the (slow, rarely-changing) disk
+// partition list is re-enumerated. Usage stats are still sampled per tick.
+const disksRefreshInterval = 60 * time.Second
+
+// fanRetryInterval caps how often a failed fan-RPM WMI probe is retried.
+const fanRetryInterval = 60 * time.Second
+
+// procIdentity holds slow-changing per-process fields cached across ticks.
+type procIdentity struct {
+	name       string
+	numThreads int32
 }
 
 // NewCollector creates a collector with specified history length.
@@ -97,18 +125,38 @@ func NewCollector(historyLimit int) *Collector {
 		historyLimit = 120
 	}
 	return &Collector{
-		historyLimit: historyLimit,
-		cpuHistory:   make([]float64, 0, historyLimit),
-		netRecvHist:  make([]float64, 0, historyLimit),
-		netSentHist:  make([]float64, 0, historyLimit),
-		gpuHistory:   make([]float64, 0, historyLimit),
-		cpuPower:     NewCPUPowerCollector(),
-		stopChan:     make(chan struct{}),
+		historyLimit:     historyLimit,
+		cpuHistory:       make([]float64, 0, historyLimit),
+		netRecvHist:      make([]float64, 0, historyLimit),
+		netSentHist:      make([]float64, 0, historyLimit),
+		gpuHistory:       make([]float64, 0, historyLimit),
+		cpuPower:         NewCPUPowerCollector(),
+		stopChan:         make(chan struct{}),
+		procNameCache:    make(map[int32]procIdentity),
+		disksRefreshTime: disksRefreshInterval,
 	}
 }
 
 // Start launches the polling loop at the specified interval.
 func (c *Collector) Start(interval time.Duration) {
+	// Query static identity data once; it never changes during runtime.
+	if hInfo, err := host.Info(); err == nil {
+		c.hostname = hInfo.Hostname
+		c.osName = fmt.Sprintf("%s %s", hInfo.Platform, hInfo.PlatformVersion)
+	}
+	if cInfos, err := cpu.Info(); err == nil && len(cInfos) > 0 {
+		c.cpuName = cInfos[0].ModelName
+	}
+	if physical, err := cpu.Counts(false); err == nil && physical > 0 {
+		c.cpuPhysicalCores = physical
+	}
+	if logical, err := cpu.Counts(true); err == nil && logical > 0 {
+		c.cpuLogicalCores = logical
+	}
+	// Probe the fan sensor once up front; QueryCPUFanRPM caches the result
+	// and rate-limits retries internally.
+	c.cachedFan = QueryCPUFanRPM()
+
 	// First immediate collection
 	c.collect()
 
@@ -126,16 +174,16 @@ func (c *Collector) Start(interval time.Duration) {
 	}()
 }
 
-// Stop terminates the polling goroutine.
+// Stop terminates the polling goroutine. Safe to call multiple times and
+// from multiple goroutines (the UI quit path and main's deferred call can
+// both reach it).
 func (c *Collector) Stop() {
-	select {
-	case <-c.stopChan:
-	default:
+	c.stopOnce.Do(func() {
 		close(c.stopChan)
 		if c.cpuPower != nil {
 			c.cpuPower.Close()
 		}
-	}
+	})
 }
 
 // GetSnapshot returns a copy of the current snapshot and history.
@@ -161,32 +209,32 @@ func (c *Collector) GetSnapshot() (SystemSnapshot, []float64, []float64, []float
 func (c *Collector) collect() {
 	var snap SystemSnapshot
 
-	// Host info
+	// Host info: only uptime is dynamic; the rest is static and was
+	// queried once at startup.
 	if hInfo, err := host.Info(); err == nil {
 		snap.Uptime = hInfo.Uptime
-		snap.Hostname = hInfo.Hostname
-		snap.OSName = fmt.Sprintf("%s %s", hInfo.Platform, hInfo.PlatformVersion)
 	}
+	snap.Hostname = c.hostname
+	snap.OSName = c.osName
 
-	// CPU info & core counts
-	if cInfos, err := cpu.Info(); err == nil && len(cInfos) > 0 {
-		snap.CPUName = cInfos[0].ModelName
-	}
-	if physical, err := cpu.Counts(false); err == nil && physical > 0 {
-		snap.CPUPhysicalCores = physical
-	}
-	if logical, err := cpu.Counts(true); err == nil && logical > 0 {
-		snap.CPULogicalCores = logical
-	}
+	// CPU info & core counts were queried once at startup (see Start).
+	snap.CPUName = c.cpuName
+	snap.CPUPhysicalCores = c.cpuPhysicalCores
+	snap.CPULogicalCores = c.cpuLogicalCores
 
-	// CPU Percentages (total and per-core)
-	if totalPcts, err := cpu.Percent(0, false); err == nil && len(totalPcts) > 0 {
-		snap.CPUTotalPct = totalPcts[0]
-	}
+	// CPU Percentages (per-core; total derived as the mean to avoid a second
+	// full CPU sampling pass per tick).
 	if corePcts, err := cpu.Percent(0, true); err == nil {
 		snap.CPUCoresPct = corePcts
-		if snap.CPULogicalCores == 0 {
-			snap.CPULogicalCores = len(corePcts)
+		if len(corePcts) > 0 {
+			var sum float64
+			for _, p := range corePcts {
+				sum += p
+			}
+			snap.CPUTotalPct = sum / float64(len(corePcts))
+			if snap.CPULogicalCores == 0 {
+				snap.CPULogicalCores = len(corePcts)
+			}
 		}
 	}
 
@@ -199,7 +247,7 @@ func (c *Collector) collect() {
 	if c.cpuPower != nil {
 		snap.CPUPowerWatts = c.cpuPower.QueryPower()
 	}
-	snap.CPUFanRPM = QueryCPUFanRPM()
+	snap.CPUFanRPM = c.fanRPM()
 
 	// Memory & Swap
 	if vMem, err := mem.VirtualMemory(); err == nil {
@@ -214,22 +262,30 @@ func (c *Collector) collect() {
 		snap.SwapUsedPercent = sMem.UsedPercent
 	}
 
-	// Disks
-	if parts, err := disk.Partitions(false); err == nil {
-		for _, p := range parts {
-			if strings.HasPrefix(p.Device, "CD-ROM") {
-				continue
+	// Disks: enumeration is slow and rarely changes; cache the partition
+	// list and refresh it every 60s. Usage stats stay per-tick.
+	if c.lastDiskScan.IsZero() || time.Since(c.lastDiskScan) >= c.disksRefreshTime {
+		if parts, err := disk.Partitions(false); err == nil {
+			c.diskPartitions = parts[:0:0]
+			for _, p := range parts {
+				if strings.HasPrefix(p.Device, "CD-ROM") {
+					continue
+				}
+				c.diskPartitions = append(c.diskPartitions, p)
 			}
-			if u, err := disk.Usage(p.Mountpoint); err == nil && u.Total > 0 {
-				snap.Disks = append(snap.Disks, DiskInfo{
-					Mountpoint:  p.Mountpoint,
-					Fstype:      p.Fstype,
-					Total:       u.Total,
-					Used:        u.Used,
-					Free:        u.Free,
-					UsedPercent: u.UsedPercent,
-				})
-			}
+		}
+		c.lastDiskScan = time.Now()
+	}
+	for _, p := range c.diskPartitions {
+		if u, err := disk.Usage(p.Mountpoint); err == nil && u.Total > 0 {
+			snap.Disks = append(snap.Disks, DiskInfo{
+				Mountpoint:  p.Mountpoint,
+				Fstype:      p.Fstype,
+				Total:       u.Total,
+				Used:        u.Used,
+				Free:        u.Free,
+				UsedPercent: u.UsedPercent,
+			})
 		}
 	}
 
@@ -267,31 +323,54 @@ func (c *Collector) collect() {
 	c.mu.Lock()
 	c.snapshot = snap
 
-	c.cpuHistory = append(c.cpuHistory, snap.CPUTotalPct)
-	if len(c.cpuHistory) > c.historyLimit {
-		c.cpuHistory = c.cpuHistory[1:]
-	}
+	c.cpuHistory = appendInPlace(c.cpuHistory, snap.CPUTotalPct, c.historyLimit)
 
-	c.netRecvHist = append(c.netRecvHist, snap.NetBytesRecvPerSec)
-	if len(c.netRecvHist) > c.historyLimit {
-		c.netRecvHist = c.netRecvHist[1:]
-	}
+	c.netRecvHist = appendInPlace(c.netRecvHist, snap.NetBytesRecvPerSec, c.historyLimit)
 
-	c.netSentHist = append(c.netSentHist, snap.NetBytesSentPerSec)
-	if len(c.netSentHist) > c.historyLimit {
-		c.netSentHist = c.netSentHist[1:]
-	}
+	c.netSentHist = appendInPlace(c.netSentHist, snap.NetBytesSentPerSec, c.historyLimit)
 
 	var gpuPct float64
 	if len(snap.GPUs) > 0 {
 		gpuPct = snap.GPUs[0].UtilizationGPU
 	}
-	c.gpuHistory = append(c.gpuHistory, gpuPct)
-	if len(c.gpuHistory) > c.historyLimit {
-		c.gpuHistory = c.gpuHistory[1:]
-	}
+	c.gpuHistory = appendInPlace(c.gpuHistory, gpuPct, c.historyLimit)
 	c.mu.Unlock()
 }
+
+// appendInPlace appends v to h, dropping the oldest entry when the
+// historyLimit is exceeded. It shifts in place instead of re-slicing so the
+// underlying array (and its capacity) is reused across ticks.
+func appendInPlace(h []float64, v float64, limit int) []float64 {
+	if len(h) < cap(h) {
+		h = append(h, v)
+	} else {
+		copy(h, h[1:])
+		h[len(h)-1] = v
+	}
+	if len(h) > limit {
+		h = h[:limit]
+	}
+	return h
+}
+
+// fanRPM returns the cached CPU fan speed. The underlying WMI probe is
+// expensive, so it runs at most once at startup and is retried at most every
+// fanRetryInterval when it yielded no reading.
+func (c *Collector) fanRPM() uint32 {
+	if c.cachedFan > 0 {
+		return c.cachedFan
+	}
+	if !c.lastFanTry.IsZero() && time.Since(c.lastFanTry) < fanRetryInterval {
+		return 0
+	}
+	c.lastFanTry = time.Now()
+	c.cachedFan = QueryCPUFanRPM()
+	return c.cachedFan
+}
+
+// procIdentityRefreshEvery is how many ticks pass before a process's
+// slow-changing identity fields (name, thread count) are re-queried.
+const procIdentityRefreshEvery = 3
 
 func (c *Collector) collectProcesses() []ProcessInfo {
 	procs, err := process.Processes()
@@ -299,29 +378,66 @@ func (c *Collector) collectProcesses() []ProcessInfo {
 		return nil
 	}
 
+	// MemTotal is needed to derive per-process memory percentage locally;
+	// reading it once here avoids a system-wide memory query per process
+	// (gopsutil's MemoryPercent re-reads it on every call).
+	var memTotal uint64
+	if vMem, err := mem.VirtualMemory(); err == nil {
+		memTotal = vMem.Total
+	}
+
+	c.procNameCacheTick++
+	refreshIdentities := c.procNameCacheTick%procIdentityRefreshEvery == 0
+
+	live := make(map[int32]struct{}, len(procs))
 	var res []ProcessInfo
 	for _, p := range procs {
-		name, err := p.Name()
-		if err != nil || name == "" {
-			continue
+		live[p.Pid] = struct{}{}
+
+		var ident procIdentity
+		if cached, ok := c.procNameCache[p.Pid]; ok && !refreshIdentities {
+			ident = cached
+		} else {
+			name, err := p.Name()
+			if err != nil || name == "" {
+				continue
+			}
+			threads, _ := p.NumThreads()
+			ident = procIdentity{name: name, numThreads: threads}
+			c.procNameCache[p.Pid] = ident
 		}
 
 		cpuPct, _ := p.CPUPercent()
-		memPct, _ := p.MemoryPercent()
+
+		// Single memory read per process: derive the percentage from RSS
+		// against the MemTotal fetched above instead of calling
+		// MemoryPercent() (which fetches RSS a second time).
 		var rss uint64
+		var memPct float32
 		if memInfo, err := p.MemoryInfo(); err == nil && memInfo != nil {
 			rss = memInfo.RSS
+			if memTotal > 0 {
+				memPct = float32(float64(rss) / float64(memTotal) * 100)
+			}
 		}
-		numThreads, _ := p.NumThreads()
 
 		res = append(res, ProcessInfo{
 			PID:        p.Pid,
-			Name:       name,
+			Name:       ident.name,
 			CPUPercent: cpuPct,
 			MemPercent: memPct,
 			MemRSS:     rss,
-			NumThreads: numThreads,
+			NumThreads: ident.numThreads,
 		})
+	}
+
+	// Drop cached identities for processes that exited.
+	if refreshIdentities {
+		for pid := range c.procNameCache {
+			if _, ok := live[pid]; !ok {
+				delete(c.procNameCache, pid)
+			}
+		}
 	}
 
 	sort.Slice(res, func(i, j int) bool {

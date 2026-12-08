@@ -29,6 +29,18 @@ type Theme struct {
 
 	SelectedBg lipgloss.Color
 	SelectedFg lipgloss.Color
+
+	// Prebuilt styles reused across rows/frames. lipgloss styles are
+	// immutable values, so building them once at startup and copying them
+	// (with Width/Height overrides where needed) avoids per-row allocation.
+	ProcCountStyle    lipgloss.Style
+	ProcHeaderStyle   lipgloss.Style
+	FilterBadgeStyle  lipgloss.Style
+	SelectedRowStyle  lipgloss.Style
+	NormalRowStyle    lipgloss.Style
+	CoreLabelStyle    lipgloss.Style
+	CoreValueStyle    lipgloss.Style
+	BarEmptyBaseStyle lipgloss.Style
 }
 
 // DefaultTheme returns the default neon btop-like color scheme.
@@ -59,6 +71,21 @@ func DefaultTheme() Theme {
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.Color("#44475a")).
 			Padding(0, 1),
+
+		ProcCountStyle:  lipgloss.NewStyle().Foreground(lipgloss.Color("#6272a4")),
+		ProcHeaderStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("#8be9fd")).Bold(true),
+		FilterBadgeStyle: lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#282a36")).
+			Background(lipgloss.Color("#ffb86c")).
+			Padding(0, 1),
+		SelectedRowStyle: lipgloss.NewStyle().
+			Background(lipgloss.Color("#bd93f9")).
+			Foreground(lipgloss.Color("#282a36")).
+			Bold(true),
+		NormalRowStyle:    lipgloss.NewStyle().Foreground(lipgloss.Color("#f8f8f2")),
+		CoreLabelStyle:    lipgloss.NewStyle().Foreground(lipgloss.Color("#6272a4")),
+		CoreValueStyle:    lipgloss.NewStyle().Foreground(lipgloss.Color("#f8f8f2")),
+		BarEmptyBaseStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("#44475a")),
 	}
 }
 
@@ -132,7 +159,7 @@ func RenderProgressBar(pct float64, width int, th Theme) string {
 	}
 
 	filledPart := lipgloss.NewStyle().Foreground(barColor).Render(strings.Repeat("■", filled))
-	emptyPart := lipgloss.NewStyle().Foreground(th.BorderNormal).Render(strings.Repeat("⬝", empty))
+	emptyPart := th.BarEmptyBaseStyle.Render(strings.Repeat("⬝", empty))
 
 	return filledPart + emptyPart
 }
