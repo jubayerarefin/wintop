@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -27,18 +28,18 @@ type GPUInfo struct {
 }
 
 type nvmlClient struct {
-	dll                     *syscall.DLL
-	getDeviceCount          *syscall.Proc
-	getHandleByIndex        *syscall.Proc
-	getName                 *syscall.Proc
-	getUtilRates            *syscall.Proc
-	getMemInfo              *syscall.Proc
-	getFanSpeed             *syscall.Proc
-	getFanSpeedRPM          *syscall.Proc
-	getTemp                 *syscall.Proc
-	getPowerUsage           *syscall.Proc
-	getEnforcedPowerLimit   *syscall.Proc
-	initialized             bool
+	dll                   *syscall.DLL
+	getDeviceCount        *syscall.Proc
+	getHandleByIndex      *syscall.Proc
+	getName               *syscall.Proc
+	getUtilRates          *syscall.Proc
+	getMemInfo            *syscall.Proc
+	getFanSpeed           *syscall.Proc
+	getFanSpeedRPM        *syscall.Proc
+	getTemp               *syscall.Proc
+	getPowerUsage         *syscall.Proc
+	getEnforcedPowerLimit *syscall.Proc
+	initialized           bool
 }
 
 type nvmlUtil struct {
@@ -222,25 +223,46 @@ func collectGPUsDirectNVML() []GPUInfo {
 	return gpus
 }
 
+var (
+	smiPathOnce      sync.Once
+	smiPath          string
+	smiFailedAt      time.Time
+	smiRetryInterval = 60 * time.Second
+)
+
+// findNvidiaSmi resolves the nvidia-smi binary once; the lookup involves
+// PATH scanning and filesystem stats, so it must not run per tick.
 func findNvidiaSmi() string {
-	if p, err := exec.LookPath("nvidia-smi"); err == nil {
-		return p
-	}
-	candidates := []string{
-		filepath.Join(os.Getenv("SystemRoot"), "System32", "nvidia-smi.exe"),
-		filepath.Join(os.Getenv("ProgramFiles"), "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe"),
-	}
-	for _, c := range candidates {
-		if _, err := os.Stat(c); err == nil {
-			return c
+	smiPathOnce.Do(func() {
+		if p, err := exec.LookPath("nvidia-smi"); err == nil {
+			smiPath = p
+			return
 		}
-	}
-	return ""
+		candidates := []string{
+			filepath.Join(os.Getenv("SystemRoot"), "System32", "nvidia-smi.exe"),
+			filepath.Join(os.Getenv("ProgramFiles"), "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe"),
+		}
+		for _, c := range candidates {
+			if _, err := os.Stat(c); err == nil {
+				smiPath = c
+				return
+			}
+		}
+	})
+	return smiPath
 }
 
 func collectGPUsFallback() []GPUInfo {
+	// Memoize failures: when NVML is unavailable and the subprocess path
+	// yields nothing, do not spawn nvidia-smi every tick — retry at most
+	// every smiRetryInterval.
+	if !smiFailedAt.IsZero() && time.Since(smiFailedAt) < smiRetryInterval {
+		return nil
+	}
+
 	smiPath := findNvidiaSmi()
 	if smiPath == "" {
+		smiFailedAt = time.Now()
 		return nil
 	}
 
@@ -251,8 +273,10 @@ func collectGPUsFallback() []GPUInfo {
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
+		smiFailedAt = time.Now()
 		return nil
 	}
+	smiFailedAt = time.Time{}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	var gpus []GPUInfo
