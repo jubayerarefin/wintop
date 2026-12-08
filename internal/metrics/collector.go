@@ -89,6 +89,7 @@ type Collector struct {
 	prevNetSent uint64
 
 	stopChan chan struct{}
+	stopOnce sync.Once
 }
 
 // NewCollector creates a collector with specified history length.
@@ -126,16 +127,16 @@ func (c *Collector) Start(interval time.Duration) {
 	}()
 }
 
-// Stop terminates the polling goroutine.
+// Stop terminates the polling goroutine. Safe to call multiple times and
+// from multiple goroutines (the UI quit path and main's deferred call can
+// both reach it).
 func (c *Collector) Stop() {
-	select {
-	case <-c.stopChan:
-	default:
+	c.stopOnce.Do(func() {
 		close(c.stopChan)
 		if c.cpuPower != nil {
 			c.cpuPower.Close()
 		}
-	}
+	})
 }
 
 // GetSnapshot returns a copy of the current snapshot and history.
